@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -25,6 +27,23 @@ from odds_sources import (
     get_fd_odds_cache, merge_odds_entry, model_implied_odds, attach_corner_avgs,
     lookup_match_corners,
 )
+
+try:  # optional alerts (notify.py) - the bot runs fine without it
+    from notify import send_shortlist_alert
+except Exception:  # pragma: no cover
+    send_shortlist_alert = None
+
+# Make sure the English leagues have an Odds API sport key (no-op if already mapped).
+# There is no known Odds API key for the National League, so it stays unmapped.
+try:
+    for _code, _key in {
+        "ELC": "soccer_efl_champ",
+        "EL1": "soccer_england_league1",
+        "EL2": "soccer_england_league2",
+    }.items():
+        FD_TO_ODDS_SPORT.setdefault(_code, _key)
+except Exception:  # pragma: no cover
+    pass
 
 
 # ================= CONFIG =================
@@ -83,6 +102,21 @@ FALLBACK_SIZE = 3
 
 COMBO_MIN_PROB = 0.35
 COMBO_TOP_N = 25
+
+# --- v3 additions ---
+DC_RHO = -0.08                      # Dixon-Coles low-score correlation (0 = plain Poisson)
+MARKET_BLEND_ALPHA_GOALS = 0.5      # model weight when blending Over/Under + BTTS with market (1.0 = model only)
+CORNERS_VAR_RATIO_DEFAULT = 1.30    # corners variance / mean (1.0 = Poisson); learned from history once enough data
+CORNERS_VAR_MIN_SAMPLES = 40
+ALLOW_MODEL_IMPLIED_IN_SHORTLIST = False   # model-implied odds are not a real price
+CALIB_BANDS = [(0.0, 0.50), (0.50, 0.55), (0.55, 0.60), (0.60, 0.65),
+               (0.65, 0.70), (0.70, 0.80), (0.80, 1.01)]
+
+# football-data.co.uk fallback for leagues football-data.org does not give us on the free plan.
+# bot league code -> football-data.co.uk division code
+COUK_FALLBACK = {"EL1": "E2", "EL2": "E3", "ENL": "EC"}
+COUK_BASE = "https://www.football-data.co.uk"
+COUK_SEASON_OVERRIDE = ""           # e.g. "2627"; blank = work it out from today's date
 
 # Tabs
 TAB_FIXTURES = "Fixtures"
@@ -154,6 +188,12 @@ def parse_rate(x: Any, default: float = float("nan")) -> float:
 def clamp(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, x))
 
+def _unreal_price_mask(df: pd.DataFrame) -> pd.Series:
+    """True for rows whose odds were model-implied (never a price anyone could bet at)."""
+    if df is None or df.empty or "odds_source" not in df.columns:
+        return pd.Series(False, index=df.index if df is not None else None)
+    return df["odds_source"].astype(str).str.strip().str.lower().isin(["model-implied", "none"])
+
 def poisson(lam: float, k: int) -> float:
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
@@ -218,14 +258,31 @@ def smart_score_v2(prob, confidence, bet, home_xg, away_xg, league_base_total):
 
 
 # ================= GOAL MODEL =================
+def _dc_tau(i: int, j: int, lh: float, la: float, rho: float) -> float:
+    """Dixon-Coles correction for the four lowest scorelines."""
+    if i == 0 and j == 0:
+        return max(0.0, 1.0 - lh * la * rho)
+    if i == 0 and j == 1:
+        return max(0.0, 1.0 + lh * rho)
+    if i == 1 and j == 0:
+        return max(0.0, 1.0 + la * rho)
+    if i == 1 and j == 1:
+        return max(0.0, 1.0 - rho)
+    return 1.0
+
+
 def match_probs(lh: float, la: float) -> Dict[str, float]:
+    """Scoreline grid from Poisson goals with a Dixon-Coles low-score adjustment (DC_RHO)."""
     ph = [poisson(lh, i) for i in range(MAX_GOALS + 1)]
     pa = [poisson(la, j) for j in range(MAX_GOALS + 1)]
+    joint = [[ph[i] * pa[j] * _dc_tau(i, j, lh, la, DC_RHO) for j in range(MAX_GOALS + 1)]
+             for i in range(MAX_GOALS + 1)]
+    total = sum(sum(row) for row in joint) or 1.0
     p_home = p_draw = p_away = p_btts_yes = 0.0
     p_over_0_5 = p_over_1_5 = p_over_2_5 = p_over_3_5 = 0.0
     for i in range(MAX_GOALS + 1):
         for j in range(MAX_GOALS + 1):
-            p = ph[i] * pa[j]
+            p = joint[i][j] / total
             if i > j: p_home += p
             elif i == j: p_draw += p
             else: p_away += p
@@ -334,7 +391,7 @@ NUMBER_COLUMNS = {
     "home_corners_avg", "away_corners_avg",
     "exp_home_corners", "exp_away_corners", "exp_total_corners", "league_avg_corners",
     "actual_corners", "avg_exp_corners", "avg_actual_corners",
-    "corners_bias", "corners_mae",
+    "corners_bias", "corners_mae", "brier", "brier_baseline",
 }
 
 # Columns that get a yellow highlight on every tab they appear on
@@ -642,6 +699,110 @@ class FD:
         return self.get("/competitions", {}).get("competitions", [])
 
 
+# ================= FOOTBALL-DATA.CO.UK FALLBACK =================
+# football-data.org's free plan does not cover League One / League Two / National League.
+# For those, results + upcoming fixtures come from football-data.co.uk instead (free CSVs).
+def _couk_season_code(ref: Optional[datetime] = None) -> str:
+    if COUK_SEASON_OVERRIDE:
+        return COUK_SEASON_OVERRIDE
+    ref = ref or now()
+    start_year = ref.year if ref.month >= 7 else ref.year - 1
+    return f"{start_year % 100:02d}{(start_year + 1) % 100:02d}"
+
+
+def _prev_season_code(code: str) -> str:
+    a = int(code[:2])
+    return f"{(a - 1) % 100:02d}{a % 100:02d}"
+
+
+def _read_couk_csv(url: str) -> pd.DataFrame:
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    try:
+        text = r.content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = r.content.decode("ISO-8859-1")
+    df = pd.read_csv(StringIO(text), on_bad_lines="skip")
+    df.columns = [str(c).strip() for c in df.columns]
+    return df
+
+
+def _couk_to_utc_iso(date_val: Any, time_val: Any) -> Optional[str]:
+    """football-data.co.uk dates are UK local time; return an ISO UTC string like the org API."""
+    d = pd.to_datetime(date_val, dayfirst=True, errors="coerce")
+    if pd.isna(d):
+        return None
+    t = ""
+    if time_val is not None and not (isinstance(time_val, float) and math.isnan(time_val)):
+        t = str(time_val).strip()
+    hh, mm = 15, 0
+    if ":" in t:
+        try:
+            hh, mm = [int(x) for x in t.split(":")[:2]]
+        except ValueError:
+            hh, mm = 15, 0
+    local = datetime(d.year, d.month, d.day, hh, mm)
+    try:
+        from zoneinfo import ZoneInfo
+        local = local.replace(tzinfo=ZoneInfo("Europe/London"))
+        return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return local.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_couk_league(bot_code: str, couk_code: str, h1: str, f1: str, f2: str):
+    """Return (fixtures, results) for one league from football-data.co.uk.
+
+    Results: this season's CSV plus last season's (so early-season form is not empty).
+    Fixtures: the site's fixtures.csv (covers roughly the next week; updated a couple of times a week).
+    """
+    season = _couk_season_code()
+    frames = []
+    for s in (_prev_season_code(season), season):
+        try:
+            frames.append(_read_couk_csv(f"{COUK_BASE}/mmz4281/{s}/{couk_code}.csv"))
+        except Exception as e:
+            log(f"  co.uk {couk_code} {s}: {e}")
+    if not frames:
+        raise RuntimeError(f"no football-data.co.uk results CSV for {couk_code}")
+    raw = pd.concat(frames, ignore_index=True)
+    need = ["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]
+    if any(c not in raw.columns for c in need):
+        raise RuntimeError(f"unexpected columns in {couk_code} CSV")
+    raw = raw.dropna(subset=need)
+
+    results = []
+    for _, r in raw.iterrows():
+        iso = _couk_to_utc_iso(r["Date"], r.get("Time"))
+        if not iso or iso[:10] < h1 or iso[:10] > f1:
+            continue
+        try:
+            hg, ag = int(float(r["FTHG"])), int(float(r["FTAG"]))
+        except (TypeError, ValueError):
+            continue
+        results.append({"league": bot_code, "utcDate": iso,
+                        "home": str(r["HomeTeam"]).strip(), "away": str(r["AwayTeam"]).strip(),
+                        "hg": hg, "ag": ag})
+    results.sort(key=lambda x: x["utcDate"])
+
+    fixtures = []
+    try:
+        fx_raw = _read_couk_csv(f"{COUK_BASE}/fixtures.csv")
+        if "Div" in fx_raw.columns:
+            fx_raw = fx_raw[fx_raw["Div"].astype(str).str.strip() == couk_code]
+            for _, r in fx_raw.iterrows():
+                if pd.isna(r.get("HomeTeam")) or pd.isna(r.get("AwayTeam")):
+                    continue
+                iso = _couk_to_utc_iso(r.get("Date"), r.get("Time"))
+                if not iso or not (f1 <= iso[:10] <= f2):
+                    continue
+                fixtures.append({"league": bot_code, "utcDate": iso,
+                                 "home": str(r["HomeTeam"]).strip(), "away": str(r["AwayTeam"]).strip()})
+    except Exception as e:
+        log(f"  co.uk fixtures.csv ({couk_code}): {e}")
+    return fixtures, results
+
+
 # ================= MODEL CORE =================
 def recency_weighted_mean(values, recent_n=RECENT_N, recent_weight=RECENT_WEIGHT):
     vals = [float(v) for v in values if v is not None and not (isinstance(v, float) and math.isnan(v))]
@@ -728,6 +889,30 @@ def h2h_goal_adjustment(rs, league, home, away):
 def confidence_score(n_home, n_away):
     n = max(0.0, float(n_home or 0) + float(n_away or 0))
     return float(n / (n + CONF_K))
+
+
+def predict_match(league_base, team_idx, rs_df, league, home, away):
+    """Expected goals (home, away), confidence and league base rates for one fixture.
+
+    Shared by the live run and backtest.py so both use the identical model.
+    """
+    base_home = safe_float(league_base.loc[league, "home_gf"], 1.35) if league in league_base.index else 1.35
+    base_away = safe_float(league_base.loc[league, "away_gf"], 1.10) if league in league_base.index else 1.10
+
+    def _get(team, col, default=1.0):
+        try:
+            return float(team_idx.loc[(league, team), col])
+        except Exception:
+            return default
+
+    ha, hd = _get(home, "home_attack"), _get(home, "home_defense")
+    aa, ad = _get(away, "away_attack"), _get(away, "away_defense")
+    n_home, n_away = _get(home, "n_home", 0), _get(away, "n_away", 0)
+    lh = max(0.2, base_home * ha * ad)
+    la = max(0.2, base_away * aa * hd)
+    dh, da = h2h_goal_adjustment(rs_df, league, home, away)
+    lh, la = max(0.2, lh + dh), max(0.2, la + da)
+    return lh, la, confidence_score(n_home, n_away), base_home, base_away
 
 
 # ================= ODDS =================
@@ -838,6 +1023,39 @@ def market_probs_for_fixture(odds_entry, home, away):
         out["p_home"], out["p_draw"], out["p_away"] = ph, pdw, pa
     return out
 
+def _two_way_prob(a_price, b_price):
+    """De-vigged probability of side A from a two-way market, or None."""
+    try:
+        a, b = float(a_price), float(b_price)
+    except (TypeError, ValueError):
+        return None
+    if a <= 1.0 or b <= 1.0:
+        return None
+    ia, ib = 1.0 / a, 1.0 / b
+    return ia / (ia + ib)
+
+
+def market_goal_probs_for_fixture(odds_entry):
+    """De-vigged market probabilities for Over 1.5 / 2.5 / 3.5 and BTTS Yes (when priced)."""
+    out = {}
+    if not odds_entry:
+        return out
+    try:
+        totals = odds_entry.get("all_totals") or {}
+        for line, col in ((1.5, "p_over_1_5"), (2.5, "p_over_2_5"), (3.5, "p_over_3_5")):
+            sides = totals.get(line) or totals.get(str(line)) or {}
+            p = _two_way_prob(sides.get("Over"), sides.get("Under"))
+            if p is not None:
+                out[col] = p
+        btts = odds_entry.get("btts") or {}
+        p = _two_way_prob(btts.get("Yes"), btts.get("No"))
+        if p is not None:
+            out["p_btts_yes"] = p
+    except Exception:
+        return out
+    return out
+
+
 def blend(model_p, market_p, alpha=MARKET_BLEND_ALPHA):
     return model_p if market_p is None else alpha * model_p + (1 - alpha) * market_p
 
@@ -846,6 +1064,9 @@ def odds_for_bet(odds_entry, bet, home, away):
     if not odds_entry:
         return None, "none"
     b = bet.strip().upper()
+    if "CORNER" in b:
+        # Corner lines must never be looked up in the goals-totals market
+        return None, "none"
     named_h2h = odds_entry.get("named_h2h", {})
     named_tot = odds_entry.get("named_totals", {})
     named_btts = odds_entry.get("named_btts", {})
@@ -946,11 +1167,13 @@ def attach_odds(df, odds_map, bankroll, apply_filter=True):
         fracs.append(decimal_to_fractional(price) if price else "")
         sources.append(source or "none")
         keeps.append(passes_odds_filter(price, source))
-        stakes.append(kelly_stake(r.get("prob"), price, bankroll) if price else "")
+        # Model-implied odds are the model's own price back at itself: not a real bet, so no stake/edge
+        real_price = bool(price) and source not in ("model-implied", "none")
+        stakes.append(kelly_stake(r.get("prob"), price, bankroll) if real_price else "")
         edge_val = ""
         try:
             p = float(r.get("prob"))
-            o = float(price) if price else None
+            o = float(price) if real_price else None
             if o and o > 1.0 and 0.0 < p < 1.0:
                 edge_val = round(p - (1.0 / o), 4)
         except (TypeError, ValueError):
@@ -984,6 +1207,9 @@ def calculate_odds_bracket_roi(history: pd.DataFrame, min_bets: int = BRACKET_MI
     h["result"] = h["result"].astype(str).str.upper()
     settled = h[h["result"].isin(["WON", "LOST"])]
     if settled.empty or "odds" not in settled.columns:
+        return {}
+    settled = settled[~_unreal_price_mask(settled)]
+    if settled.empty:
         return {}
     settled = settled.copy()
     settled["odds_num"] = pd.to_numeric(settled["odds"], errors="coerce")
@@ -1361,12 +1587,57 @@ def _poisson_cdf_ge(lam: float, k: int) -> float:
     return max(0.0, min(1.0, 1.0 - s))
 
 
+def _nb_cdf_ge(mu: float, k: int, var_ratio: float) -> float:
+    """P(X >= k) for a negative binomial with mean mu and variance mu * var_ratio.
+
+    Corners are over-dispersed (variance above the mean), so a plain Poisson makes
+    very high and very low totals look more likely/unlikely than they are.
+    """
+    if mu <= 0:
+        return 0.0 if k > 0 else 1.0
+    if var_ratio <= 1.001:
+        return _poisson_cdf_ge(mu, k)
+    r = mu / (var_ratio - 1.0)
+    p = 1.0 / var_ratio
+    pmf = math.exp(r * math.log(p))          # P(X = 0)
+    s = 0.0
+    for i in range(0, k):
+        s += pmf
+        pmf *= (i + r) / (i + 1.0) * (1.0 - p)
+    return max(0.0, min(1.0, 1.0 - s))
+
+
+def estimate_corners_var_ratio(history) -> float:
+    """Learn variance/mean of corners from settled bets (expected vs actual), else use the default."""
+    default = CORNERS_VAR_RATIO_DEFAULT
+    if history is None or history.empty:
+        return default
+    if "exp_total_corners" not in history.columns or "actual_corners" not in history.columns:
+        return default
+    d = history.copy()
+    d["exp_c"] = pd.to_numeric(d["exp_total_corners"], errors="coerce")
+    d["act_c"] = pd.to_numeric(d["actual_corners"], errors="coerce")
+    d = d.dropna(subset=["exp_c", "act_c"])
+    d = d[d["exp_c"] > 0]
+    if d.empty:
+        return default
+    d["_m"] = d["utcDate"].astype(str).str[:10] + "|" + d["home"].astype(str) + "|" + d["away"].astype(str)
+    d = d.drop_duplicates(subset=["_m"])
+    if len(d) < CORNERS_VAR_MIN_SAMPLES:
+        return default
+    ratio = float(((d["act_c"] - d["exp_c"]) ** 2).mean() / d["exp_c"].mean())
+    return clamp(ratio, 1.05, 2.5)
+
+
 def build_over_corners(
     probs_df: pd.DataFrame,
     line: float = 9.5,
     top_n: int = TOP_N,
+    var_ratio: Optional[float] = None,
 ) -> pd.DataFrame:
-    """Rank fixtures by P(corners > line) using Poisson(exp_total_corners)."""
+    """Rank fixtures by P(corners > line) using a negative binomial on exp_total_corners."""
+    if var_ratio is None:
+        var_ratio = CORNERS_VAR_RATIO_DEFAULT
     if probs_df is None or probs_df.empty:
         return pd.DataFrame()
     if "exp_total_corners" not in probs_df.columns:
@@ -1383,7 +1654,7 @@ def build_over_corners(
             continue
         # Over 9.5 → need 10+ corners
         need = int(math.floor(line) + 1)
-        prob = _poisson_cdf_ge(lam, need)
+        prob = _nb_cdf_ge(lam, need, var_ratio)
         if prob < 0.35:
             continue
         conf = safe_float(r.get("confidence"), 0.5)
@@ -1454,6 +1725,15 @@ def build_shortlist(best_df, safe_df, bal_df, size=SHORTLIST_SIZE):
     if "rank" in mix.columns:
         mix = mix.drop(columns=["rank"])
 
+    # Model-implied odds are not a real price: keep them out unless there is nothing else
+    if not ALLOW_MODEL_IMPLIED_IN_SHORTLIST and "odds_source" in mix.columns:
+        unreal = _unreal_price_mask(mix)
+        if (~unreal).any():
+            mix = mix[~unreal].copy()
+        else:
+            mix = mix.copy()
+            mix["warning"] = "NO BOOKMAKER PRICE - model-implied odds only"
+
     if "score" in mix.columns:
         mix = mix.sort_values("score", ascending=False)
     elif "prob" in mix.columns:
@@ -1493,6 +1773,8 @@ def build_dashboard(shortlist, history, bankroll):
             wins = int((settled["result"].astype(str).str.upper() == "WON").sum())
             n = len(settled)
             rows.append({"metric": "Settled bets", "value": n})
+            n_real = int((~_unreal_price_mask(settled)).sum())
+            rows.append({"metric": "Settled with a real bookmaker price", "value": n_real})
             rows.append({"metric": "Historical hit rate", "value": f"{wins / n * 100:.0f}%"})
             profit = pd.to_numeric(settled.get("profit"), errors="coerce")
             rows.append({"metric": "Historical profit (units)", "value": f"{profit.sum():.2f}"})
@@ -1658,8 +1940,11 @@ def settle_history(history, rs_df):
             stake = float(h.get("stake") or 0)
         except Exception:
             stake = 0.0
+        # Model-implied prices were never available to bet at: no profit / CLV for those
+        price_src = str(h.get("odds_source", "")).strip().lower()
+        real_price = price_src not in ("model-implied", "none")
         # Unit profit (1-unit stake) and money profit (Kelly stake)
-        if odds > 1:
+        if odds > 1 and real_price:
             unit = round(odds - 1, 3) if won else -1.0
             out.at[i, "profit"] = unit
             out.at[i, "profit_money"] = round(stake * unit, 2) if stake > 0 else ""
@@ -1671,7 +1956,7 @@ def settle_history(history, rs_df):
             closing = float(h.get("closing_odds") or 0)
         except Exception:
             closing = 0.0
-        if odds > 1 and closing > 1:
+        if real_price and odds > 1 and closing > 1:
             # CLV in probability points: implied_close - implied_entry
             out.at[i, "clv"] = round((1.0 / closing) - (1.0 / odds), 4)
         else:
@@ -1826,6 +2111,65 @@ def _corners_accuracy_rows(settled: pd.DataFrame) -> List[Dict[str, Any]]:
     return rows
 
 
+def _band_label(lo: float, hi: float) -> str:
+    if lo <= 0.0:
+        return "under 50%"
+    if hi > 1.0:
+        return "80%+"
+    return f"{round(lo * 100)}–{round(hi * 100)}%"
+
+
+_CALIB_ORDER = ["Brier score (lower is better)"] + [_band_label(lo, hi) for lo, hi in CALIB_BANDS]
+
+
+def _calibration_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
+    """Is a '60%' pick really winning ~60%? Brier score plus predicted-vs-actual by probability band."""
+    if df is None or df.empty or "prob_num" not in df.columns:
+        return []
+    d = df[df["prob_num"].notna()].copy()
+    if d.empty:
+        return []
+    y = d["won_flag"].astype(float)
+    p = d["prob_num"].astype(float)
+    n = len(d)
+    brier = float(((p - y) ** 2).mean())
+    base = float(y.mean())
+    brier_base = base * (1.0 - base)
+    if n < 30:
+        note = "LOW SAMPLE"
+    else:
+        note = "BETTER THAN BASE RATE" if brier < brier_base else "WORSE THAN BASE RATE"
+    rows = [{
+        "grouping": "calibration", "value": "Brier score (lower is better)", "bets": n,
+        "won": int(y.sum()), "lost": n - int(y.sum()),
+        "hit_rate": f"{round(base * 100)}%", "avg_prob": round(float(p.mean()), 3),
+        "brier": round(brier, 4), "brier_baseline": round(brier_base, 4), "note": note,
+    }]
+    for lo, hi in CALIB_BANDS:
+        sub = d[(d["prob_num"] >= lo) & (d["prob_num"] < hi)]
+        if sub.empty:
+            continue
+        m = len(sub)
+        actual = float(sub["won_flag"].mean())
+        predicted = float(sub["prob_num"].mean())
+        gap = actual - predicted
+        if m < SAMPLE_SIZE_WARNING:
+            band_note = "LOW SAMPLE"
+        elif gap < -0.05:
+            band_note = "OVERCONFIDENT"
+        elif gap > 0.05:
+            band_note = "UNDERCONFIDENT"
+        else:
+            band_note = "WELL CALIBRATED"
+        rows.append({
+            "grouping": "calibration", "value": _band_label(lo, hi), "bets": m,
+            "won": int(sub["won_flag"].sum()), "lost": m - int(sub["won_flag"].sum()),
+            "hit_rate": f"{round(actual * 100)}%", "avg_prob": round(predicted, 3),
+            "calib_gap": f"{gap * 100:+.1f} pts", "note": band_note,
+        })
+    return rows
+
+
 def build_accuracy(history):
     """Settled-bet performance by overall / bet / source / league / odds bracket / odds source.
 
@@ -1875,6 +2219,10 @@ def build_accuracy(history):
         out["stake_num"] = pd.to_numeric(out.get("stake"), errors="coerce")
         out["odds_num"] = pd.to_numeric(out.get("odds"), errors="coerce")
         out["clv_num"] = pd.to_numeric(out.get("clv"), errors="coerce")
+        # Model-implied odds are not real prices: keep them out of every ROI / odds statistic
+        _unreal = _unreal_price_mask(out)
+        for _c in ("profit_num", "profit_money_num", "stake_num", "odds_num", "clv_num"):
+            out.loc[_unreal, _c] = float("nan")
         out["odds_bracket"] = out["odds_num"].map(_odds_bracket)
         if "odds_source" not in out.columns:
             out["odds_source"] = ""
@@ -1954,11 +2302,14 @@ def build_accuracy(history):
 
     # Expected total corners (from All_Games_Best) vs actual
     rows.extend(_corners_accuracy_rows(settled))
+    # Calibration: predicted probability vs how often it actually won
+    rows.extend(_calibration_rows(settled_dedup))
 
     df = pd.DataFrame(rows)
     order = {
         "OVERALL": 0,
         "expected corners": 0.5,
+        "calibration": 0.7,
         "by bet type": 1,
         "by source tab": 2,
         "by league": 3,
@@ -1977,6 +2328,11 @@ def build_accuracy(history):
         if g == "OVERALL":
             # all bets first, then last 30 days
             return (base, 0 if "all bets" in str(row["value"]) else 1)
+        if g == "calibration":
+            try:
+                return (base, _CALIB_ORDER.index(row["value"]))
+            except ValueError:
+                return (base, 99)
         if g == "expected corners":
             # "all matches" first, then leagues by sample size
             return (base, 0 if str(row["value"]) == "all matches" else 1, -int(row["bets"] or 0))
@@ -1985,6 +2341,48 @@ def build_accuracy(history):
     df["_s"] = df.apply(_sort_key, axis=1)
     return df.sort_values("_s").drop(columns=["_s"]).reset_index(drop=True)
 
+
+
+# ================= ALERTS =================
+def _config_get(label: str) -> str:
+    """Read a value from the Config tab by its label in column A."""
+    try:
+        ws = open_sheet().worksheet(TAB_CONFIG)
+        for row in ws.get_all_values():
+            if len(row) >= 2 and str(row[0]).strip().lower() == label:
+                return str(row[1])
+    except Exception:
+        pass
+    return ""
+
+
+def _config_set(label: str, value: str) -> None:
+    try:
+        sh = open_sheet()
+        ws = _get_or_create_ws(sh, TAB_CONFIG, rows=20, cols=6)
+        vals = ws.get_all_values()
+        for i, row in enumerate(vals, start=1):
+            if row and str(row[0]).strip().lower() == label:
+                ws.update(range_name=f"B{i}", values=[[value]])
+                return
+        n = len(vals) + 1
+        ws.update(range_name=f"A{n}:B{n}", values=[[label, value]])
+    except Exception as e:
+        log(f"  config write failed ({label}): {e}")
+
+
+def maybe_send_alert(shortlist, bankroll) -> None:
+    """Send the shortlist via Telegram/email (see notify.py) - only when it has changed since the last alert."""
+    if send_shortlist_alert is None or shortlist is None or shortlist.empty:
+        return
+    keys = sorted(f"{r.get('home')}|{r.get('away')}|{r.get('bet')}" for _, r in shortlist.iterrows())
+    digest = hashlib.sha1("\n".join(keys).encode("utf-8")).hexdigest()[:16]
+    if _config_get("last_alert_hash") == digest:
+        log("  alert: shortlist unchanged since last alert, not re-sending")
+        return
+    if send_shortlist_alert(shortlist, bankroll):
+        _config_set("last_alert_hash", digest)
+        log("  alert sent")
 
 
 # ================= MAIN =================
@@ -2012,6 +2410,7 @@ def main():
 
     fixtures, results, access_rows = [], [], []
     for code in codes:
+        fx_start, rs_start = len(fixtures), len(results)
         time.sleep(SLEEP_SECONDS)
         try:
             fx = fd.matches(code, "SCHEDULED", f1, f2)
@@ -2042,7 +2441,27 @@ def main():
             rs_ok, rs_n, rs_err = False, 0, str(e)
             log(f"skip results {code}: {e}")
 
-        access_rows.append({"code": code, "fixtures_ok": fx_ok, "fixtures_n": fx_n, "fixtures_err": fx_err,
+        source_used = "football-data.org"
+        # football-data.org's free plan has no League One / Two / National League data.
+        # If it gave us no results for one of those, use football-data.co.uk for the whole league
+        # (never mix sources inside one league: team names differ between them).
+        if code in COUK_FALLBACK and len(results) == rs_start:
+            try:
+                cf, cr = fetch_couk_league(code, COUK_FALLBACK[code], h1, f1, f2)
+                if cr:
+                    del fixtures[fx_start:]
+                    fixtures.extend(cf)
+                    results.extend(cr)
+                    source_used = "football-data.co.uk (fallback)"
+                    fx_ok, fx_n, fx_err = True, len(cf), ""
+                    rs_ok, rs_n, rs_err = True, len(cr), ""
+                    log(f"{code}: used football-data.co.uk fallback ({len(cf)} fixtures, {len(cr)} results)")
+                else:
+                    log(f"{code}: co.uk fallback returned no results")
+            except Exception as e:
+                log(f"{code}: co.uk fallback failed: {e}")
+        access_rows.append({"code": code, "source": source_used,
+                            "fixtures_ok": fx_ok, "fixtures_n": fx_n, "fixtures_err": fx_err,
                             "results_ok": rs_ok, "results_n": rs_n, "results_err": rs_err})
 
     fx_df = pd.DataFrame(fixtures)
@@ -2096,18 +2515,7 @@ def main():
     probs_rows = []
     for _, r in fx_df.iterrows():
         league, home, away = r["league"], r["home"], r["away"]
-        base_home = safe_float(league_base.loc[league, "home_gf"], 1.35) if league in league_base.index else 1.35
-        base_away = safe_float(league_base.loc[league, "away_gf"], 1.10) if league in league_base.index else 1.10
-        def _get(team, col, default=1.0):
-            try: return float(team_idx.loc[(league, team), col])
-            except: return default
-        ha, hd, aa, ad = _get(home, "home_attack"), _get(home, "home_defense"), _get(away, "away_attack"), _get(away, "away_defense")
-        n_home, n_away = _get(home, "n_home", 0), _get(away, "n_away", 0)
-        lh = max(0.2, base_home * ha * ad)
-        la = max(0.2, base_away * aa * hd)
-        dh, da = h2h_goal_adjustment(rs_df, league, home, away)
-        lh, la = max(0.2, lh + dh), max(0.2, la + da)
-        conf = confidence_score(n_home, n_away)
+        lh, la, conf, base_home, base_away = predict_match(league_base, team_idx, rs_df, league, home, away)
         p = match_probs(lh, la)
         probs_rows.append({"utcDate": r["utcDate"], "league": league, "home": home, "away": away,
                            "home_xg": round(lh, 3), "away_xg": round(la, 3),
@@ -2136,6 +2544,16 @@ def main():
         probs_df.at[i, "p_x2"] = probs_df.at[i, "p_draw"] + probs_df.at[i, "p_away"]
         probs_df.at[i, "p_12"] = probs_df.at[i, "p_home"] + probs_df.at[i, "p_away"]
 
+        # Over/Under and BTTS: blend with the de-vigged market too (when those prices exist)
+        gm = market_goal_probs_for_fixture(odds_map.get((row["league"], row["home"], row["away"])))
+        for col in ("p_over_1_5", "p_over_2_5", "p_over_3_5", "p_btts_yes"):
+            if col in gm:
+                probs_df.at[i, col] = blend(float(row[col]), gm[col], MARKET_BLEND_ALPHA_GOALS)
+        probs_df.at[i, "p_under_1_5"] = 1.0 - probs_df.at[i, "p_over_1_5"]
+        probs_df.at[i, "p_under_2_5"] = 1.0 - probs_df.at[i, "p_over_2_5"]
+        probs_df.at[i, "p_under_3_5"] = 1.0 - probs_df.at[i, "p_over_3_5"]
+        probs_df.at[i, "p_btts_no"] = 1.0 - probs_df.at[i, "p_btts_yes"]
+
     # ---------- All_Games_Best is the source of truth for expected total corners ----------
     # Built first so its expected corners are stamped onto every other tab and the history.
     all_games_raw = build_all_games_best(probs_df)
@@ -2154,12 +2572,14 @@ def main():
 
     # ---------- Over 9.5 Corners ----------
     log("Over_9_5_Corners...")
+    corners_var = estimate_corners_var_ratio(history)
+    log(f"  corners variance/mean ratio: {corners_var:.2f}")
     soft_corners = attach_odds(
-        build_over_corners(probs_df, line=9.5, top_n=TOP_N * 2),
+        build_over_corners(probs_df, line=9.5, top_n=TOP_N * 2, var_ratio=corners_var),
         odds_map, bankroll, apply_filter=False,
     )
     strict_corners = attach_odds(
-        build_over_corners(probs_df, line=9.5, top_n=TOP_N),
+        build_over_corners(probs_df, line=9.5, top_n=TOP_N, var_ratio=corners_var),
         odds_map, bankroll, apply_filter=False,
     )
     corners_df = ensure_at_least_one(strict_corners, soft_corners, size=3)
@@ -2242,6 +2662,11 @@ def main():
     write_df(TAB_ACCURACY, build_accuracy(history))
 
     set_visible_tabs(visible_tabs)
+
+    try:
+        maybe_send_alert(shortlist, bankroll)
+    except Exception as e:
+        log(f"alert skipped: {e}")
     log("=== DONE ===")
 
 
